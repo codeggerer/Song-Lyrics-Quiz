@@ -2755,27 +2755,53 @@
 
         function cleanString(str) {
             if (!str) return '';
-            return normalizeHomoglyphs(repairUmlauts(str))
+            const s = normalizeHomoglyphs(repairUmlauts(str))
                 .normalize('NFKC')
                 .toLowerCase()
-                // Unsichtbare Unicode-Steuerzeichen, weiche Trennzeichen & fehlerhafte Ersetzungszeichen entfernen
-                .replace(/[\u200B-\u200D\uFEFF\u00AD\u2060\u00A0\uFFFD]/g, '')
-                // Alle Varianten von einfachen und doppelten Anführungszeichen entfernen
-                .replace(/['’‘´`′'""„“‟”«»‹›]/g, '')
-                // Bindestriche und Gedankenstriche
-                .replace(/[-–—―]/g, '')
-                // Satzzeichen, Auslassungszeichen (…), Klammern und Sonderzeichen
-                .replace(/[.,!?;:()\[\]{}…\/\\_~*^#@<>+=\|&$§]/g, '')
+                // Keycap-Emojis (z.B. 1️⃣, 2️⃣, #️⃣) komplett entfernen, damit keine einzelne Ziffer zurückbleibt
+                .replace(/[0-9#*]\uFE0F?\u20E3/g, '')
+                // Unsichtbare Unicode-Steuerzeichen, Variation-Selectors & kombinierende Symbol-Overlays entfernen
+                .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFE00-\uFE0F\uFEFF\u00AD\uFFFD\u20D0-\u20FF]/g, '')
+                .replace(/[\u{E0100}-\u{E01EF}]/gu, '')
+                // Alle Zeichen außer Buchstaben (\p{L}), kombinierenden Akzenten (\p{M}), Ziffern (\p{Nd}) und Leerzeichen entfernen
+                // Entfernt automatisch Satzzeichen, /, ⁄, ∕, Bindestriche, Anführungszeichen, Musiknoten ♪♫, Emojis etc.
+                .replace(/[^\p{L}\p{M}\p{Nd}\s]/gu, '')
+                .replace(/\s+/g, ' ')
                 .trim();
+
+            // Tokens ohne einen einzigen Buchstaben oder eine Ziffer (z.B. reine Musiknoten oder Emojis) verwerfen
+            if (!/[\p{L}\p{Nd}]/u.test(s)) return '';
+            return s;
         }
 
-        // Erlaubt das Raten von Umlauten sowohl als ä/ö/ü als auch als ae/oe/ue
+        // Erlaubt das Raten von Umlauten (ä/ö/ü/ß <-> ae/oe/ue/ss) sowie allen Akzenten/Diakritika (déjà -> deja, ï -> i, ñ -> n, ç -> c usw.)
         function getMatchKey(clean) {
+            if (!clean) return '';
             return clean
                 .replace(/ä/g, 'ae')
                 .replace(/ö/g, 'oe')
                 .replace(/ü/g, 'ue')
-                .replace(/ß/g, 'ss');
+                .replace(/ß/g, 'ss')
+                .replace(/æ/g, 'ae')
+                .replace(/œ/g, 'oe')
+                .replace(/ø/g, 'o')
+                .replace(/ł/g, 'l')
+                .replace(/[đð]/g, 'd')
+                .replace(/þ/g, 'th')
+                .replace(/ı/g, 'i')
+                .normalize('NFD')
+                .replace(/[\u0300-\u036f]/g, '')
+                .normalize('NFC');
+        }
+
+        function tokenizeLyricsLine(line) {
+            if (!line) return [];
+            return line
+                .replace(/\[.*?\]/g, '')
+                // Einheiten wie "km / h" (mit Leerzeichen um beliebige Schrägstriche) als ein Wort zusammenhalten
+                .replace(/\b(km|mp)[ \t]*[/⁄∕／][ \t]*(h)\b/gi, '$1/$2')
+                .split(/\s+/)
+                .filter(Boolean);
         }
 
         function escapeHtml(text) {
@@ -3476,7 +3502,7 @@
             if (!autoFillerEnabled || !words || words.length === 0) return;
             let newlyRevealed = 0;
             words.forEach(w => {
-                if (!w.found && w.isChorus !== false && isFillerWord(w.clean)) {
+                if (!w.found && w.isChorus !== false && (isFillerWord(w.clean) || isFillerWord(w.matchKey))) {
                     w.found = true;
                     if (w.element) {
                         w.element.className = 'word-box found';
@@ -5924,7 +5950,7 @@
             rawLyrics.trim().split('\n').forEach(rawLine => {
                 const trimmed = rawLine.trim();
                 if (!trimmed || /^\s*\[.*?\]\s*$/.test(trimmed)) return;
-                const tokens = trimmed.replace(/\[.*?\]/g, '').split(/\s+/);
+                const tokens = tokenizeLyricsLine(trimmed);
                 tokens.forEach(token => {
                     const clean = cleanString(token);
                     if (clean) {
@@ -6040,11 +6066,13 @@
                         }
                     }
 
-                    const lineTokens = trimmedLine.replace(/\[.*?\]/g, '').split(/\s+/);
+                    const lineTokens = tokenizeLyricsLine(trimmedLine);
+                    let lineHasWords = false;
                     lineTokens.forEach(token => {
                         if (!token.trim()) return;
                         const clean = cleanString(token);
                         if (!clean) return;
+                        lineHasWords = true;
 
                         const div = document.createElement('div');
                         div.className = 'word-box';
@@ -6097,10 +6125,12 @@
                         globalWordIdx++;
                     });
 
-                    // Zeilenumbruch innerhalb des Blocks
-                    const b = document.createElement('div');
-                    b.className = 'break';
-                    container.appendChild(b);
+                    // Zeilenumbruch innerhalb des Blocks (nur wenn die Zeile sichtbare Wörter hat)
+                    if (lineHasWords) {
+                        const b = document.createElement('div');
+                        b.className = 'break';
+                        container.appendChild(b);
+                    }
                 });
 
                 // Optischer Abstand zwischen Strophen-Blöcken
@@ -6304,7 +6334,11 @@
                     }
                 });
 
-                foundUniqueCount++;
+                const foundUniques = new Set();
+                words.forEach(w => {
+                    if (w.found && w.isChorus !== false) foundUniques.add(w.clean);
+                });
+                foundUniqueCount = foundUniques.size;
                 this.value = '';
 
                 // Sudden Death: Nur EINMAL +suddenBonusSeconds Zeitbonus pro neu entdecktem Unique-Wort, begrenzt auf suddenMaxTime!
@@ -6917,7 +6951,7 @@
             const wordSongCounts = {};
             allLyrics.forEach(lyricText => {
                 const uniqueInSong = new Set();
-                lyricText.replace(/\[.*?\]/g, '').split(/\s+/).forEach(token => {
+                tokenizeLyricsLine(lyricText).forEach(token => {
                     const clean = cleanString(token);
                     if (clean) uniqueInSong.add(clean);
                 });
